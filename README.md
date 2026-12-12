@@ -11,6 +11,7 @@ In this codelab you write one of those processes: `/dev/hello`. `cat /dev/hello`
 3. Write a resource manager: the dispatch loop, the default POSIX handlers, and your own `read` and `write`.
 4. Build a bootable QNX 8.0 image with `mkqnximage`, boot it in QEMU and check the console output.
 5. Add real-time behavior: a monotonic timer that delivers pulses to the dispatch loop, at a fixed priority.
+6. Give the device a command of its own with `devctl()`, and call it from a C client.
 
 **What you need**
 
@@ -34,6 +35,7 @@ cd qnx8-resmgr-codelab
 | `host/Dockerfile` | Small Linux image that runs `qcc` and `mkqnximage` (step 3) |
 | `src/hello.c` | The resource manager (step 4) |
 | `src/ticks.c` | The same pattern with a timer pulse and a fixed priority (step 7) |
+| `src/hello_devctl.h`, `src/hello_reset.c` | A `devctl()` command for `/dev/hello` and a C client that calls it (step 8) |
 | `scripts/build-image.sh` | Compiles `hello.c` and builds the QNX image (step 5) |
 | `scripts/boot.sh` | Boots the image in QEMU and checks what `/dev/hello` answered (step 6) |
 
@@ -130,13 +132,16 @@ codelab: read 1: Hello from a QNX 8.0 resource manager
 codelab: read 2: Hi from the shell
 codelab: long write refused
 codelab: read 3: Hi from the shell
+codelab: reset refused on a read-only open: Bad file descriptor
+codelab: reset: Hello from a QNX 8.0 resource manager
+codelab: read 4: Hello from a QNX 8.0 resource manager
 codelab: ticks grew
-  360467   1 system/bin/ticks              20f RECEIVE        1
+  376851   1 system/bin/ticks              20f RECEIVE        1
 codelab: done
 boot: all checks passed
 ```
 
-The first lines tell you four things (step 7 explains the `ticks` lines):
+The first lines tell you four things (step 7 explains the `ticks` lines and step 8 the `reset` lines):
 
 - The device exists with the type and permissions from `iofunc_attr_init`.
 - `cat` read the whole message once and stopped at EOF.
@@ -188,10 +193,48 @@ In the `pidin` line, `20f` means priority 20 with the FIFO policy, and `RECEIVE`
 
 This checks that pulses arrive and that the priority took effect. It doesn't measure timing: under QEMU, how exactly the pulses are spaced says nothing about a real target.
 
-## 8. Try next
+## 8. Give the device a command: `devctl()`
+
+`read()` and `write()` move bytes. A device usually also needs commands that aren't bytes: set the baud rate, eject, reset. On QNX that is `devctl()`. The client sends a command number, and optionally data, to the same resource manager, and the handler's return value comes back as the call's result. Here you add one command to `/dev/hello`: restore the default message.
+
+**Name the command.** Server and client have to agree on the number, so it lives in a header both include, [`src/hello_devctl.h`](src/hello_devctl.h). `__DION` builds a command that carries no data in either direction (`__DIOT` sends data to the server, `__DIOF` gets data back, `__DIOTF` both), and `_DCMD_MISC` is the class for commands of your own.
+
+```c
+#define DCMD_HELLO_RESET __DION(_DCMD_MISC, 0x01)
+```
+
+**Handle it.** In [`src/hello.c`](src/hello.c), `hello_devctl()` first lets `iofunc_devctl_default()` answer the generic commands every device has. Anything else that isn't `DCMD_HELLO_RESET` gets `ENOSYS`. A reset changes the message, so it follows the same rule as `write()`: the client must have opened the device for writing, otherwise `EBADF`. The reply is the empty `io_devctl_t` output, so the client's call returns `EOK`.
+
+```c
+int status = iofunc_devctl_default(ctp, msg, ocb);
+if (status != _RESMGR_DEFAULT) return status;
+if (msg->i.dcmd != DCMD_HELLO_RESET) return ENOSYS;
+if (!(ocb->ioflag & _IO_FLAG_WR)) return EBADF;
+```
+
+Register it next to the other handlers with `io_funcs.devctl = hello_devctl;`.
+
+**Call it from C.** [`src/hello_reset.c`](src/hello_reset.c) is an ordinary POSIX program: `open()`, `devctl()`, `read()`. Note that `devctl()` returns an errno value (`EOK` is 0); it doesn't return -1 and set `errno`. The client tries twice: from a read-only open, which the server must refuse, then from a read-write open, and prints what it reads back.
+
+```c
+int err = devctl(fd, DCMD_HELLO_RESET, NULL, 0, NULL);
+if (err != EOK) fprintf(stderr, "devctl: %s\n", strerror(err));
+```
+
+Step 5 already built `hello_reset` and step 6 already ran it, right after the long write. These are the lines `boot.sh` requires:
+
+```text
+codelab: reset refused on a read-only open: Bad file descriptor
+codelab: reset: Hello from a QNX 8.0 resource manager
+codelab: read 4: Hello from a QNX 8.0 resource manager
+```
+
+`read 4` comes from `cat`, a different process, so the reset changed the device for everyone, not only for the client that asked.
+
+## 9. Try next
 
 - Make `read()` return a counter that goes up on every `open()`. Store it in the OCB: define `IOFUNC_OCB_T` before including `<sys/iofunc.h>` and give the defaults your own `ocb_calloc`.
-- Add a `devctl()` command that resets the message to the default, and a small client that calls it.
+- Add a second command with `__DIOF` that returns the message length, so a client can size its buffer before it reads.
 - Keep a per-open snapshot in the OCB for `/dev/ticks`, so a client that reads in small pieces can't see two different values.
 - Start `hello` with `procmgr_ability()` restrictions, so it keeps only the privileges it needs after `resmgr_attach()`.
 
@@ -201,8 +244,9 @@ This checks that pulses arrive and that the priority took effect. It doesn't mea
 - `read 1` is missing or empty: without `waitfor`, the first `cat` can run before `hello` has registered `/dev/hello`. Keep the `waitfor /dev/hello 10` after `hello &`.
 - `pthread_setschedparam: Operation not permitted`: the program needs the privilege to set `SCHED_FIFO`. The boot script runs it as root.
 - `codelab: ticks did not grow`: the timer isn't reaching the loop. Check that `dispatch_context_alloc()` comes after `pulse_attach()`, and that the pulse code passed to `SIGEV_PULSE_INIT` is the one `pulse_attach()` returned.
+- `codelab: reset accepted on a read-only open`: the `_IO_FLAG_WR` check is missing from `hello_devctl()`. `devctl: Function not implemented`: the command reached the server but not your handler; check `io_funcs.devctl = hello_devctl;` and that both programs include the same `hello_devctl.h`.
 - `boot.sh` exits 1: it prints the `codelab:` lines it found. Compare them with step 6. The full console is in `vm/output/console.log`.
 
 ## Tested with
 
-QNX SDP 8.0 (baseline `com.qnx.qnx800`), `qcc` with gcc 12.2 for x86_64, `mkqnximage --type=qemu`, QEMU from Homebrew, Docker Desktop on macOS on Apple silicon. Written and tested in November 2026 by Design Master Solutions for the QNX Global Hackathon. License: Apache-2.0.
+QNX SDP 8.0 (baseline `com.qnx.qnx800`), `qcc` with gcc 12.2 for x86_64, `mkqnximage --type=qemu`, QEMU from Homebrew, Docker Desktop on macOS on Apple silicon. Written and tested in November 2026 (step 8 added and tested on 12 December 2026) by Design Master Solutions for the QNX Global Hackathon. License: Apache-2.0.

@@ -7,9 +7,11 @@ source "$HOME/qnx800/qnxsdp-env.sh" >/dev/null
 mkdir -p /vm/bin /vm/local/snippets
 qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -Wall -Wextra -Werror -O2 /work/src/hello.c -o /vm/bin/hello
 file /vm/bin/hello
+qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -Wall -Wextra -Werror -O2 /work/src/hello_reset.c -o /vm/bin/hello_reset
 qcc -Vgcc_ntox86_64 -std=c11 -D_QNX_SOURCE -Wall -Wextra -Werror -O2 /work/src/ticks.c -o /vm/bin/ticks
 # Put the binary in the image as /system/bin/hello.
 echo "[perms=555] bin/hello=/vm/bin/hello" > /vm/local/snippets/system_files.custom
+echo "[perms=555] bin/hello_reset=/vm/bin/hello_reset" >> /vm/local/snippets/system_files.custom
 echo "[perms=555] bin/ticks=/vm/bin/ticks" >> /vm/local/snippets/system_files.custom
 # Commands the image runs at the end of boot. The "codelab:" lines are what scripts/boot.sh checks.
 cat > /vm/local/snippets/post_start.custom <<'SH'
@@ -26,6 +28,8 @@ else
     echo "codelab: long write refused"
 fi
 echo "codelab: read 3: $(cat /dev/hello)"
+/system/bin/hello_reset
+echo "codelab: read 4: $(cat /dev/hello)"
 /system/bin/ticks &
 waitfor /dev/ticks 10
 first=$(cat /dev/ticks)

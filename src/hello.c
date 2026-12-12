@@ -3,13 +3,15 @@
 #include <sys/iofunc.h> /* include before dispatch.h so the handlers get iofunc_ocb_t */
 #include <sys/dispatch.h>
 #include <sys/stat.h>
+#include "hello_devctl.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define MESSAGE_SIZE 64
-static char message[MESSAGE_SIZE] = "Hello from a QNX 8.0 resource manager\n";
+static const char default_message[] = "Hello from a QNX 8.0 resource manager\n";
+static char message[MESSAGE_SIZE];
 static size_t message_len;
 
 static int hello_read(resmgr_context_t *ctp, io_read_t *msg, iofunc_ocb_t *ocb)
@@ -50,9 +52,26 @@ static int hello_write(resmgr_context_t *ctp, io_write_t *msg, iofunc_ocb_t *ocb
     return _RESMGR_NPARTS(0);
 }
 
+/* devctl(fd, DCMD_HELLO_RESET, ...) restores the default message. Like write(), it needs a write open. */
+static int hello_devctl(resmgr_context_t *ctp, io_devctl_t *msg, iofunc_ocb_t *ocb)
+{
+    int status = iofunc_devctl_default(ctp, msg, ocb); /* the generic commands every device has */
+    if (status != _RESMGR_DEFAULT) return status;
+    if (msg->i.dcmd != DCMD_HELLO_RESET) return ENOSYS;
+    if (!(ocb->ioflag & _IO_FLAG_WR)) return EBADF;
+
+    memcpy(message, default_message, sizeof default_message);
+    message_len = sizeof default_message - 1;
+    ocb->attr->flags |= IOFUNC_ATTR_MTIME | IOFUNC_ATTR_CTIME;
+
+    memset(&msg->o, 0, sizeof msg->o); /* ret_val 0, no data back */
+    return _RESMGR_PTR(ctp, &msg->o, sizeof msg->o);
+}
+
 int main(void)
 {
-    message_len = strlen(message);
+    memcpy(message, default_message, sizeof default_message);
+    message_len = sizeof default_message - 1;
 
     dispatch_t *dpp = dispatch_create(); /* channel that receives the clients' messages */
     if (!dpp) { perror("dispatch_create"); return EXIT_FAILURE; }
@@ -65,6 +84,7 @@ int main(void)
     io_funcs.read64 = hello_read;
     io_funcs.write = hello_write;
     io_funcs.write64 = hello_write;
+    io_funcs.devctl = hello_devctl;
 
     iofunc_attr_t attr; /* what `ls -l /dev/hello` shows: a character device, rw for everyone */
     iofunc_attr_init(&attr, S_IFCHR | 0666, NULL, NULL);
